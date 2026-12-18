@@ -1,0 +1,2 @@
+# Python 3.10+; use a dedicated virtual environment.
+sentence-transformers>=5.1,<6

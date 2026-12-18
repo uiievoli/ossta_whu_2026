@@ -1,0 +1,8 @@
+__pycache__/
+data/
+.env
+.venv/
+runs/
+models.aliyun.json
+models.three.json
+generation.json
