@@ -62,7 +62,7 @@ def embed(config, texts, query=False):
     key_name = config.get('key_env', '')
     key = config.get('api_key','') or (os.environ.get(key_name, '') if key_name else '')
     if key_name and not key:
-        raise ValueError('尚未设置 API Key，请在网页的检索区域直接输入密钥。')
+        raise ValueError('尚未设置 API Key。建库或重建请在 02 区设置模型密钥，检索可在 04 区输入。')
     result = []
     batch_size = int(config.get('batch_size',10))
     if not 1 <= batch_size <= 32:
@@ -163,6 +163,7 @@ class Store:
 
     def state(self):
         with self.connect() as db:
+            db.execute('BEGIN')
             docs = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
             signature = self.signature(docs)
             indexes = []
@@ -173,9 +174,16 @@ class Store:
                 item['count'] = db.execute('SELECT count(*) FROM vectors WHERE index_id=?', (item['id'],)).fetchone()[0]
                 indexes.append(item)
             models = [dict(r) for r in db.execute('SELECT * FROM models')]
+            configs = {}
             for model in models:
                 model['config'] = json.loads(model['config'])
-                model['key_available'] = bool(self.api_keys.get(model['id']) or os.environ.get(model['config'].get('key_env','')))
+                config = configs[model['id']] = model['config']
+                model['key_available'] = bool(self.api_keys.get(self.key_slot(model['id'], config))
+                                              or os.environ.get(config.get('key_env','')))
+            for item in indexes:
+                current = configs.get(item['model_id'])
+                item['model_missing'] = current is None
+                item['config_changed'] = current is not None and current != item['config']
             return {'documents':[dict(d) for d in docs], 'models':models, 'indexes':indexes}
 
     def document(self, data, ident=None):
@@ -192,34 +200,70 @@ class Store:
                 db.execute('INSERT INTO documents VALUES(?,?,?,?)', (ident,title,str(data.get('source','')),text))
         return {'id':ident}
 
-    def model(self, data):
-        config = dict(data['config'])
-        api_key=clean_api_key(config['api_key']) if config.get('api_key') else ''
+    @staticmethod
+    def key_slot(model_id, config):
+        # Old indexes can still query their original endpoint after a model edit.
+        return model_id, config.get('base_url', '').rstrip('/')
+
+    def model(self, data, ident=None):
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            previous = None
+            if ident is not None:
+                row = db.execute('SELECT * FROM models WHERE id=?', (ident,)).fetchone()
+                if not row:
+                    raise ValueError('模型配置不存在')
+                previous = json.loads(row['config'])
+            name = str(data.get('name', '')).strip()
+            if not name:
+                raise ValueError('配置名称不能为空')
+            config = {**(previous or {}), **data['config']}
+            if previous and config['kind'] != previous['kind']:
+                raise ValueError('不能修改已有模型的类型')
+            api_key = clean_api_key(config['api_key']) if config.get('api_key') else ''
+            if previous and previous['kind'] in ('word','char'):
+                # The built-in encoders have fixed parameters. Only their names are editable.
+                config = previous
+            else:
+                config = self.validate_config(config)
+            if previous:
+                # Never forward an existing environment credential to a new endpoint.
+                if config['kind'] == 'api':
+                    same_url = self.key_slot(ident, previous) == self.key_slot(ident, config)
+                    config['key_env'] = previous.get('key_env','') if same_url else ''
+                db.execute('UPDATE models SET name=?,config=? WHERE id=?', (name,json.dumps(config),ident))
+            else:
+                ident = uid()
+                db.execute('INSERT INTO models VALUES(?,?,?)', (ident,name,json.dumps(config)))
+        if api_key and config['kind'] == 'api':
+            self.api_keys[self.key_slot(ident, config)] = api_key
+        return {'id':ident}
+
+    @staticmethod
+    def validate_config(raw):
+        allowed = ('kind','base_url','model','key_env','query_prefix','document_prefix','revision','device')
+        config = {k:str(raw.get(k,'')) for k in allowed}
         kind = config.get('kind')
         if kind not in ('local','api'):
             raise ValueError('请选择 local 或 api 类型')
-        if kind == 'api' and urlparse(config.get('base_url','')).scheme not in ('http','https'):
-            raise ValueError('请填写 HTTP(S) 嵌入接口地址，结尾通常为 /v1')
-        if not str(data.get('name','')).strip() or not str(config.get('model','')).strip():
-            raise ValueError('配置名称与模型 ID 不能为空')
-        # Save only a named environment variable, never an API key.
-        allowed = ('kind','base_url','model','key_env','query_prefix','document_prefix','revision','device')
-        config = {k:str(config.get(k,'')) for k in allowed}
-        config['batch_size'] = int(data['config'].get('batch_size',16 if kind=='local' else 10))
+        config['model'] = config['model'].strip()
+        if not config['model']:
+            raise ValueError('模型 ID 不能为空')
+        if kind == 'api':
+            config['base_url'] = config['base_url'].strip()
+            url = urlparse(config['base_url'])
+            if url.scheme not in ('http','https') or not url.hostname or url.username is not None or url.query or url.fragment:
+                raise ValueError('请填写不含凭据和查询参数的 HTTP(S) 接口地址，结尾通常为 /v1')
+        config['batch_size'] = int(raw.get('batch_size',16 if kind=='local' else 10))
         if not 1<=config['batch_size']<=32:
             raise ValueError('batch_size 须为 1–32')
         if kind == 'local':
             config['device'] = config['device'] or 'cpu'
-        if data['config'].get('dimensions'):
-            config['dimensions'] = int(data['config']['dimensions'])
+        if kind == 'api' and raw.get('dimensions') not in (None, ''):
+            config['dimensions'] = int(raw['dimensions'])
             if config['dimensions']<=0:
                 raise ValueError('dimensions 须为正数')
-        ident = uid()
-        with self.connect() as db:
-            db.execute('INSERT INTO models VALUES(?,?,?)', (ident,data['name'],json.dumps(config)))
-        if api_key:
-            self.api_keys[ident] = api_key
-        return {'id':ident}
+        return config
 
     def credentials(self,data):
         ident=str(data.get('model_id',''))
@@ -234,10 +278,13 @@ class Store:
                     row=db.execute('SELECT model_id,config FROM indexes WHERE id=?',(index_id,)).fetchone()
                     if not row:
                         raise ValueError('索引不存在')
-                    if json.loads(row['config'])['kind']=='api':
-                        targets.append(row['model_id'])
+                    config = json.loads(row['config'])
+                    if config['kind']=='api':
+                        targets.append(self.key_slot(row['model_id'],config))
             if not targets:
                 raise ValueError('所选索引均为本地模型，不需要 API Key')
+            if len({url for _, url in targets}) > 1:
+                raise ValueError('勾选的接口地址不同，请按地址分别设置 API Key')
             for target in targets:
                 self.api_keys[target]=key
             return {'ok':True}
@@ -246,33 +293,61 @@ class Store:
                 model=db.execute('SELECT config FROM models WHERE id=?',(ident,)).fetchone()
             if not model or json.loads(model['config'])['kind']!='api':
                 raise ValueError('请选择有效的 API 模型')
+            ident = self.key_slot(ident, json.loads(model['config']))
         self.api_keys[ident]=key
         return {'ok':True}
 
-    def build(self, data):
-        size, overlap = int(data.get('size',400)), int(data.get('overlap',60))
-        chunks('', size, overlap)
+    def rebuild(self, ident):
+        return self.build({}, rebuild_id=ident)
+
+    def build(self, data, rebuild_id=None):
+        # Capture the inputs together, then release the DB while encoding.
         with self.connect() as db:
+            db.execute('BEGIN')
+            old = None
+            if rebuild_id is not None:
+                old = db.execute('SELECT * FROM indexes WHERE id=?', (rebuild_id,)).fetchone()
+                if not old:
+                    raise ValueError('索引不存在')
+                data = dict(old)
+            model_id = data['model_id']
             docs = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
-            model = db.execute('SELECT * FROM models WHERE id=?', (data['model_id'],)).fetchone()
-        if not docs or not model:
+            model = db.execute('SELECT * FROM models WHERE id=?', (model_id,)).fetchone()
+        if not docs or (not model and not old):
             raise ValueError('请先添加文档并选择有效模型')
-        config = json.loads(model['config'])
+        size, overlap = int(data.get('size',400)), int(data.get('overlap',60))
+        config = json.loads((model or old)['config'])
+        signature = self.signature(docs)
         records = []
         for doc in docs:
             for start, end, text in chunks(doc['text'],size,overlap):
                 chunk_id = hashlib.sha256(f"{doc['id']}:{start}:{end}:{text}".encode()).hexdigest()
                 records.append((chunk_id,doc['id'],doc['title'],start,end,text))
-        vectors = embed({**config,'api_key':self.api_keys.get(model['id'],'')},[r[-1] for r in records])
-        ident = uid()
+        key = self.api_keys.get(self.key_slot(model_id, config), '')
+        vectors = embed({**config,'api_key':key},[r[-1] for r in records])
+        if not vectors or len(vectors) != len(records) or not vectors[0] or any(len(v) != len(vectors[0]) for v in vectors):
+            raise ValueError('嵌入结果数量或维度异常，请检查模型配置')
+        dimension = len(vectors[0])
+        if config.get('dimensions') and dimension != config['dimensions']:
+            raise ValueError('实际向量维度与配置不符，请检查模型配置')
+        ident = rebuild_id or uid()
+        # Replace only after rechecking every input under the SQLite write lock.
         with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
             current = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
-            if self.signature(current) != self.signature(docs):
+            if self.signature(current) != signature:
                 raise ValueError('构建期间文档发生变化，请重新构建')
-            if not db.execute('SELECT 1 FROM models WHERE id=?',(model['id'],)).fetchone():
-                raise ValueError('构建期间模型配置已删除')
-            db.execute('INSERT INTO indexes VALUES(?,?,?,?,?,?,?,?,?)',
-                       (ident,str(data.get('name') or model['name']),model['id'],json.dumps(config),self.signature(docs),size,overlap,len(vectors[0]),time.time()))
+            if db.execute('SELECT * FROM models WHERE id=?',(model_id,)).fetchone() != model:
+                raise ValueError('构建期间模型配置已变化，请重新构建')
+            if old:
+                if db.execute('SELECT * FROM indexes WHERE id=?',(ident,)).fetchone() != old:
+                    raise ValueError('构建期间索引已删除或已被重建，请刷新页面')
+                db.execute('UPDATE indexes SET config=?,signature=?,dimension=?,created=? WHERE id=?',
+                           (json.dumps(config),signature,dimension,time.time(),ident))
+                db.execute('DELETE FROM vectors WHERE index_id=?',(ident,))
+            else:
+                db.execute('INSERT INTO indexes VALUES(?,?,?,?,?,?,?,?,?)',
+                           (ident,str(data.get('name') or model['name']),model_id,json.dumps(config),signature,size,overlap,dimension,time.time()))
             db.executemany('INSERT INTO vectors VALUES(?,?,?,?,?,?,?,?)',
                            [(ident,*r,json.dumps(v)) for r,v in zip(records,vectors)])
         return {'id':ident}
@@ -292,12 +367,19 @@ class Store:
                     raise ValueError('索引不存在或已过期，请重新建立')
                 signatures.add((index['signature'],index['size'],index['overlap']))
                 config=json.loads(index['config'])
-                if config['kind']=='api' and config.get('key_env') and not (self.api_keys.get(index['model_id']) or os.environ.get(config['key_env'])):
+                key = self.api_keys.get(self.key_slot(index['model_id'],config),'')
+                if config['kind']=='api' and config.get('key_env') and not (key or os.environ.get(config['key_env'])):
                     raise ValueError('索引「'+index['name']+'」尚未设置 API Key。请在“04 / 同问题检索对比”的 API Key 输入框中填写密钥后重试。')
                 start = time.perf_counter()
-                query = embed({**json.loads(index['config']),'api_key':self.api_keys.get(index['model_id'],'')},[question],query=True)[0]
+                query = embed({**config,'api_key':key},[question],query=True)[0]
                 if len(query) != index['dimension']:
                     raise ValueError('查询向量维度发生变化，请检查模型版本并重建索引')
+                # Read metadata and vectors from one snapshot, without locking during API requests.
+                db.execute('BEGIN')
+                current_index = db.execute('SELECT * FROM indexes WHERE id=?',(ident,)).fetchone()
+                current_docs = db.execute('SELECT * FROM documents ORDER BY id').fetchall()
+                if current_index != index or self.signature(current_docs) != signature:
+                    raise ValueError('检索期间索引或文档有变更，请重新检索')
                 hits = []
                 for row in db.execute('SELECT * FROM vectors WHERE index_id=?',(ident,)):
                     vector = json.loads(row['vector'])
@@ -305,6 +387,7 @@ class Store:
                     del hit['vector']
                     hit['score'] = sum(a*b for a,b in zip(query,vector))
                     hits.append(hit)
+                db.commit()
                 hits.sort(key=lambda h:(-h['score'],h['chunk_id']))
                 results.append({'index_id':ident,'name':index['name'],'kind':json.loads(index['config'])['kind'],
                                 'elapsed_ms':round((time.perf_counter()-start)*1000,2),'hits':hits[:k]})
@@ -364,8 +447,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path == '/static/evidence.js':
-            body=(ROOT/'static'/'evidence.js').read_bytes()
+        if self.path in ('/static/evidence.js','/static/management.js'):
+            body=(ROOT/self.path[1:]).read_bytes()
             self.send_response(200)
             self.send_header('Content-Type','text/javascript; charset=utf-8')
             self.send_header('Content-Length',str(len(body)))
@@ -411,6 +494,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.store.delete(kind,ident)
             elif self.command == 'PUT' and self.path.startswith('/api/documents/'):
                 result = self.store.document(data,self.path.rsplit('/',1)[1])
+            elif self.command == 'PUT' and re.fullmatch(r'/api/models/[^/]+',self.path):
+                result = self.store.model(data,self.path.rsplit('/',1)[1])
+            elif self.command == 'POST' and re.fullmatch(r'/api/indexes/[^/]+/rebuild',self.path):
+                result = self.store.rebuild(self.path.split('/')[3])
             else:
                 actions = {'/api/documents':self.store.document,'/api/models':self.store.model,
                            '/api/indexes':self.store.build,'/api/compare':self.compare,'/api/rag':self.rag,'/api/credentials':self.store.credentials,'/api/evidence/replay':self.replay}
