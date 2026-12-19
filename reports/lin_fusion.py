@@ -84,6 +84,13 @@ def analyze(cases):
     for (a,b),values in overlaps.items():
         print('Jaccard',MODELS[a],MODELS[b],f'{mean(values):.2%}')
     print('Union coverage:',union_hits,'of',len(cases))
+    types = [baseline[c['id'],'BGE']['question_type'] for c in cases]
+    print('Type, questions, Top-10 all-support counts (BGE, E5, v4, RRF10), union')
+    for kind in sorted(set(types)):
+        ids = [n for n,t in enumerate(types) if t == kind]
+        complete = [sum(scores[m][i][9] == 1 for i in ids) for m in methods[:4]]
+        covered = sum(recall(cases[i],fuse(cases[i]['ranks'],10),30) == 1 for i in ids)
+        print(kind,len(ids),complete,covered)
     for k in (3,10):
         wins = {m:{i for i,row in enumerate(scores[m],1) if row[k-1]==1} for m in methods[:4]}
         print('K',k,'all three models:',len(set.intersection(*(wins[m] for m in MODELS))),
